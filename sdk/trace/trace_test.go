@@ -1295,7 +1295,8 @@ func (e reentrantRecordError) Error() string {
 }
 
 func TestRecordErrorAllowsReentrantErrorFormatting(t *testing.T) {
-	tp := NewTracerProvider()
+	te := NewTestExporter()
+	tp := NewTracerProvider(WithSyncer(te), WithResource(resource.Empty()))
 	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
 
 	done := make(chan struct{})
@@ -1306,10 +1307,28 @@ func TestRecordErrorAllowsReentrantErrorFormatting(t *testing.T) {
 
 	select {
 	case <-done:
-		span.End()
 	case <-time.After(2 * time.Second):
 		t.Fatal("RecordError deadlocked while formatting a reentrant error")
 	}
+	span.End()
+
+	got := te.Spans()
+	require.Len(t, got, 1)
+	events := got[0].events
+	require.Len(t, events, 2)
+	// Error() runs before the exception event is added, so its event comes first.
+	assert.Equal(t, "from Error", events[0].Name)
+	assert.Equal(t, semconv.ExceptionEventName, events[1].Name)
+	assert.Contains(t, events[1].Attributes, semconv.ExceptionMessage("boom"))
+}
+
+type countingError struct {
+	calls *atomic.Int32
+}
+
+func (e countingError) Error() string {
+	e.calls.Add(1)
+	return "counted"
 }
 
 func TestRecordErrorAfterEnd(t *testing.T) {
@@ -1318,11 +1337,14 @@ func TestRecordErrorAfterEnd(t *testing.T) {
 	_, span := tp.Tracer(t.Name()).Start(t.Context(), "span")
 
 	span.End()
-	span.RecordError(errors.New("ignored"))
+
+	var calls atomic.Int32
+	span.RecordError(countingError{calls: &calls})
 
 	got := te.Spans()
 	require.Len(t, got, 1)
 	assert.Empty(t, got[0].events)
+	assert.Zero(t, calls.Load(), "Error must not be called on an ended span")
 }
 
 func TestRecordErrorWithStackTrace(t *testing.T) {
